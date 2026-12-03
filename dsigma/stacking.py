@@ -7,16 +7,30 @@ from astropy.cosmology import FlatLambdaCDM
 from astropy.units import UnitConversionError
 from . import surveys
 from .physics import mpc_per_degree, lens_magnification_shear_bias
-import jax.numpy as jnp
-import jax
 
-jax.config.update("jax_enable_x64", True)
-import jaxopt
+try:
+    import mlx.core as mx
+    import mlx.optimizers as optim
+
+    BACKEND = "mlx"
+
+except ImportError:
+    try:
+        import jax
+        import jax.numpy as jnp
+        import jaxopt
+
+        BACKEND = "jax"
+
+    except ImportError:
+        import numpy as np
+        from scipy.optimize import minimize
+
+        BACKEND = "scipy"
 
 __all__ = [
     "number_of_pairs",
     "raw_tangential_shear",
-    "raw_cross_shear",
     "raw_excess_surface_density",
     "photo_z_dilution_factor",
     "boost_factor",
@@ -71,14 +85,19 @@ def raw_tangential_shear(table_l):
 
 
 def raw_cross_shear(table_l):
-    """Compute the average cross shear for a catalog."""
-    return np.sum(
-        table_l["sum w_ls e_x"].data * table_l["w_sys"].data[:, None], axis=0
-    ) / np.sum(table_l["sum w_ls"].data * table_l["w_sys"].data[:, None], axis=0)
+    """Compute the average tangential shear for a catalog.
 
+    Parameters
+    ----------
+    table_l : astropy.table.Table
+        Precompute results for the lenses.
 
-def raw_cross_shear(table_l):
-    """Compute the average cross shear for a catalog."""
+    Returns
+    -------
+    delta_sigma : numpy.ndarray
+        The raw, uncorrected tangential shear in each radial bin.
+
+    """
     return np.sum(
         table_l["sum w_ls e_x"].data * table_l["w_sys"].data[:, None], axis=0
     ) / np.sum(table_l["sum w_ls"].data * table_l["w_sys"].data[:, None], axis=0)
@@ -432,6 +451,10 @@ def tangential_shear(
     result["z_l"] = mean_lens_redshift(table_l)
     result["z_s"] = mean_source_redshift(table_l)
 
+    if not return_table:
+        if cross:
+            return result["ex"].data
+
     if boost_correction:
         if table_r is None:
             raise ValueError(
@@ -476,8 +499,6 @@ def tangential_shear(
         result["et"] -= result["et_r"]
 
     if not return_table:
-        if cross:
-            return result["ex"].data
         return result["et"].data
 
     return result
@@ -618,75 +639,284 @@ def excess_surface_density(
 
 
 def _get_pz(table):
+    # Redshift bin centres from edges stored in table metadata
     zmid = 0.5 * (table.meta["zbins_pdf"][1:] + table.meta["zbins_pdf"][:-1])
+    # Stack p(z) across all lens-source pairs, weighted by w_ls, then normalise
     pzbf = np.sum(table["sum_pzbf"], axis=0) / np.sum(table["sum w_ls"])
-    pzbf = pzbf / np.trapz(pzbf, zmid, axis=1).reshape(-1, 1)
+    pzbf = pzbf / np.trapezoid(pzbf, zmid, axis=1).reshape(
+        -1, 1
+    )  # unit-normalise each rp bin
     return pzbf
 
 
 def get_pz(table_l, table_r=None):
     result = Table()
-    result["pz_l"] = _get_pz(table_l)
+    result["pz_l"] = _get_pz(table_l)  # p(z) for lenses
     if table_r is not None:
-        result["pz_r"] = _get_pz(table_r)
+        result["pz_r"] = _get_pz(table_r)  # p(z) for randoms
     result.meta["z_mid"] = 0.5 * (
         table_l.meta["zbins_pdf"][1:] + table_l.meta["zbins_pdf"][:-1]
     )
     return result
 
 
-def gaussian(x, mean, std):
-    return (
-        1.0
-        / jnp.sqrt(2.0 * jnp.pi)
-        / std
-        * jnp.exp(-1.0 * (x - mean) ** 2.0 / (2.0 * std**2.0))
-    )
+if BACKEND == "mlx":
 
+    def gaussian(x, mean, std):
+        return mx.exp(-0.5 * ((x - mean) / std) ** 2) / (
+            std * mx.sqrt(mx.array(2.0 * np.pi))
+        )
 
-def model_in(params, resultpz):
-    mean = params[0]
-    std = params[1]
-    f = params[2:]
-    if "pz_r" in resultpz.keys():
-        background = resultpz["pz_r"]
-    else:
-        background = resultpz["pz_l"][-1].reshape(1, -1)
-    return (
-        f[:, None] * gaussian(resultpz.meta["z_mid"], mean, std).reshape(1, -1)
-        + (1 - f)[:, None] * background
-    )
+    def model_fn(mean, std, f, z_mid, background):
+        g = gaussian(z_mid, mean, std)
+        return f[:, None] * g[None, :] + (1.0 - f)[:, None] * background
 
+    def chi2_fn(mean, std, f, data, z_mid, background):
+        model = model_fn(mean, std, f, z_mid, background)
+        residuals = model - data
+        mask = data > 0
+        return mx.sum((residuals**2) * mask)
 
-def chi2(params, resultpz):
-    data = resultpz["pz_l"]
-    mean = params[0]
-    std = params[1]
-    f = params[2:]
-    model = model_in(params, resultpz)
-    pdflistflat = data
-    return jnp.sum(((model - data)[data > 0]) ** 2)
+    _chi2_grad = mx.value_and_grad(chi2_fn, argnums=(0, 1, 2))
+
+    def _project(mean, std, f):
+        mean = mx.clip(mean, 0.0, 2.0)
+        std = mx.clip(std, 1e-4, 0.15)
+        f = mx.clip(f, 0.0, 1.0)
+        return mean, std, f
+
+    def optimize(table_l, table_r=None, rp=None, n_iter=10000, lr=1e-3, tol=1e-5):
+        resultpz = get_pz(table_l, table_r)
+
+        data = mx.array(resultpz["pz_l"].astype(np.float64))
+        z_mid = mx.array(resultpz.meta["z_mid"].astype(np.float64))
+
+        if "pz_r" in resultpz.colnames:
+            background = mx.array(resultpz["pz_r"].astype(np.float64))
+        else:
+            background = data[-1:, :]
+
+        mean = mx.array(0.4)
+        std = mx.array(0.05)
+        f = mx.full((len(rp),), 0.3)
+
+        scheduler = optim.cosine_decay(init=lr, decay_steps=n_iter)
+        optimizer = optim.Adam(learning_rate=scheduler)
+
+        prev_loss = float("inf")
+
+        for i in range(n_iter):
+            loss, (g_mean, g_std, g_f) = _chi2_grad(
+                mean, std, f, data, z_mid, background
+            )
+
+            params = {"mean": mean, "std": std, "f": f}
+            grads = {"mean": g_mean, "std": g_std, "f": g_f}
+
+            updated = optimizer.apply_gradients(grads, params)
+
+            mean, std, f = updated["mean"], updated["std"], updated["f"]
+            mean, std, f = _project(mean, std, f)
+            mx.eval(mean, std, f)
+
+            loss_val = float(loss)
+
+            if abs(loss_val - prev_loss) < tol:
+                break
+            prev_loss = loss_val
+
+        return float(mean), float(std), np.array(f), resultpz
+
+elif BACKEND == "jax":
+
+    def gaussian(x, mean, std):
+        return (
+            1.0
+            / jnp.sqrt(2.0 * jnp.pi)
+            / std
+            * jnp.exp(-((x - mean) ** 2) / (2.0 * std**2))
+        )
+
+    def model_fn(params, resultpz):
+        mean = params[0]
+        std = params[1]
+        f = params[2:]
+
+        if "pz_r" in resultpz.colnames:
+            background = resultpz["pz_r"]
+        else:
+            background = resultpz["pz_l"][-1].reshape(1, -1)
+
+        g = gaussian(resultpz.meta["z_mid"], mean, std)
+        return f[:, None] * g.reshape(1, -1) + (1 - f)[:, None] * background
+
+    def chi2(params, resultpz):
+        data = resultpz["pz_l"]
+        model = model_fn(params, resultpz)
+        return jnp.sum(((model - data)[data > 0]) ** 2)
+
+    def optimize(table_l, table_r=None, rp=None, **kwargs):
+        resultpz = get_pz(table_l, table_r)
+
+        params_init = jnp.array([0.5, 0.01] + [0.5] * len(rp))
+
+        bounds = [(0.0, 2), (1e-4, 0.15)]
+        bounds.extend([(0.0, 1.0)] * len(rp))
+
+        fun = lambda x: chi2(x, resultpz)
+
+        solver = jaxopt.ScipyBoundedMinimize(
+            fun=fun,
+            method="L-BFGS-B",
+            tol=1e-6,
+            maxiter=600,
+        )
+
+        res = solver.run(params_init, bounds=jnp.array(bounds).T)
+
+        params = np.array(res.params)
+        return params[0], params[1], params[2:], resultpz
+
+else:
+
+    def gaussian(x, mean, std):
+        return (
+            1.0
+            / np.sqrt(2.0 * np.pi)
+            / std
+            * np.exp(-((x - mean) ** 2) / (2.0 * std**2))
+        )
+
+    def model_fn(params, resultpz):
+        mean = params[0]
+        std = params[1]
+        f = params[2:]
+
+        if "pz_r" in resultpz.colnames:
+            background = resultpz["pz_r"]
+        else:
+            background = resultpz["pz_l"][-1].reshape(1, -1)
+
+        g = gaussian(resultpz.meta["z_mid"], mean, std)
+        return f[:, None] * g.reshape(1, -1) + (1 - f)[:, None] * background
+
+    def chi2(params, resultpz):
+        data = resultpz["pz_l"]
+        model = model_fn(params, resultpz)
+        return np.sum(((model - data)[data > 0]) ** 2)
+
+    def optimize(table_l, table_r=None, rp=None, **kwargs):
+        resultpz = get_pz(table_l, table_r)
+
+        params_init = np.array([0.5, 0.01] + [0.5] * len(rp))
+
+        bounds = [(0.0, 2), (1e-4, 0.15)]
+        bounds.extend([(0.0, 1.0)] * len(rp))
+
+        res = minimize(
+            lambda x: chi2(x, resultpz),
+            params_init,
+            bounds=bounds,
+            method="L-BFGS-B",
+        )
+
+        params = res.x
+        return params[0], params[1], params[2:], resultpz
 
 
 def get_boost(
-    table_l, table_r=None, rp=None, method="L-BFGS-B", returnfullparams=False
+    table_l,
+    table_r=None,
+    rp=None,
+    returnfullparams=False,
+    plot=False,
+    **kwargs,
 ):
-    params_init = jnp.array([0.5, 0.01] + [0.5 for i in range(len(rp))])
-    bnds = [(0.0, 2), (0.0001, 0.15)]
-    bnds.extend([(0.0, 1.0) for i in range(len(params_init[2:]))])
-    resultpz = get_pz(table_l, table_r)
-    fun = lambda x: chi2(x, resultpz)
-    tol = 1e-6
-    method = method  # 'SLSQP'
-    options = {
-        "disp": False,
-        "ftol": tol,
-        "gtol": tol,
-    }
-    jscMin = jaxopt.ScipyBoundedMinimize(
-        fun=fun, method=method, tol=tol, options=options, maxiter=600
+    print("Fitting boost factor model to p(z) data using backend:", BACKEND)
+    mean, std, f, resultpz = optimize(
+        table_l,
+        table_r=table_r,
+        rp=rp,
+        **kwargs,
     )
-    res = jscMin.run(params_init, bounds=jnp.array(bnds).T)
+    if plot:
+        plot_boost_fit(mean, std, f, resultpz, rp)
     if returnfullparams:
-        return res.params
-    return 1.0 / (1.0 - res.params[2:])
+        return np.array([mean, std] + list(f))
+
+    return 1.0 / (1.0 - np.array(f))
+
+
+def evaluate_boost_fit(
+    mean,
+    std,
+    f,
+    resultpz,
+    rp,
+):
+    z_mid = np.array(resultpz.meta["z_mid"])
+    data = np.array(resultpz["pz_l"])
+
+    if "pz_r" in resultpz.colnames:
+        background = np.array(resultpz["pz_r"])
+    else:
+        background = data[-1:, :]
+
+    # Gaussian model
+    g = np.exp(-0.5 * ((z_mid - mean) / std) ** 2) / (std * np.sqrt(2 * np.pi))
+
+    model = f[:, None] * g[None, :] + (1 - f)[:, None] * background
+
+    residuals = model - data  # / (data + 1e-8)
+    boost = 1.0 / (1.0 - f)
+
+    return z_mid, data, model, residuals, boost
+
+
+def plot_boost_fit(mean, std, f, resultpz, rp):
+    import matplotlib.pyplot as plt
+
+    z_mid, data, model, residuals, boost = evaluate_boost_fit(
+        mean, std, f, resultpz, rp
+    )
+
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4))
+
+    # -------------------------
+    # (1) p(z): data vs model
+    # -------------------------
+    ax = axes[0]
+    for i in range(len(rp)):
+        ax.plot(z_mid, data[i], label=f"rp={rp[i]:.2f}")
+        ax.plot(z_mid, model[i], linestyle="--")
+
+    ax.set_title("p(z): data vs model")
+    ax.set_xlabel("z")
+    ax.set_ylabel("p(z)")
+    ax.legend(fontsize=7)
+
+    # -------------------------
+    # (2) contamination / boost
+    # -------------------------
+    ax = axes[1]
+    ax.semilogx(rp, boost, "o-")
+    ax.axhline(1.0, linestyle="--", color="k")
+    ax.set_title("Boost factor")
+    ax.set_xlabel("r_p")
+    ax.set_ylabel("B(r_p)")
+
+    # -------------------------
+    # (3) residuals
+    # -------------------------
+    ax = axes[2]
+    for i in range(len(rp)):
+        ax.plot(z_mid, residuals[i])
+
+    ax.axhline(0, color="k", linestyle="--")
+    ax.set_title("Residuals")
+    ax.set_xlabel("z")
+    ax.set_ylabel("model - data")
+
+    plt.tight_layout()
+    plt.savefig(f"boost_fit_{BACKEND}.png", dpi=300)
+    plt.show()
