@@ -15,7 +15,10 @@ from .helpers import spherical_to_cartesian
 
 # import multiprocessing as mp
 # mp.set_start_method('spawn', force=True)
+
 from joblib import Parallel, delayed
+from threadpoolctl import threadpool_limits  # installed with scikit-learn
+from tqdm.auto import tqdm
 
 
 __all__ = [
@@ -27,8 +30,9 @@ __all__ = [
 ]
 
 
-def compute_jackknife_fields(table, centers, distance_threshold=1,
-                             weights=None, seed=None):
+def compute_jackknife_fields(
+    table, centers, distance_threshold=1, weights=None, seed=None
+):
     """Compute the centers for jackknife regions using DBSCAN and KMeans.
 
     The function first runs DBSCAN to identify continous fields of points.
@@ -64,14 +68,13 @@ def compute_jackknife_fields(table, centers, distance_threshold=1,
         The coordinates of the centers of the jackknife regions.
 
     """
-    x, y, z = spherical_to_cartesian(table['ra'].data, table['dec'].data)
+    x, y, z = spherical_to_cartesian(table["ra"].data, table["dec"].data)
     xyz = np.column_stack((x, y, z))
-    xyz = np.column_stack(spherical_to_cartesian(
-        table['ra'].data, table['dec'].data))
+    xyz = np.column_stack(spherical_to_cartesian(table["ra"].data, table["dec"].data))
 
     if isinstance(centers, np.ndarray):
         kdtree = cKDTree(centers)
-        table['field_jk'] = kdtree.query(xyz)[1]
+        table["field_jk"] = kdtree.query(xyz)[1]
         return centers
 
     if weights is None:
@@ -82,21 +85,22 @@ def compute_jackknife_fields(table, centers, distance_threshold=1,
     if not isinstance(distance_threshold, u.quantity.Quantity):
         distance_threshold *= u.deg
 
-    eps = np.sqrt(
-        2 - 2 * np.cos(distance_threshold.to(u.rad).value))
-    c = DBSCAN(eps=eps, algorithm='kd_tree').fit(xyz).labels_
+    eps = np.sqrt(2 - 2 * np.cos(distance_threshold.to(u.rad).value))
+    c = DBSCAN(eps=eps, algorithm="kd_tree").fit(xyz).labels_
 
     w_c = np.bincount(c[c != -1], weights=weights[c != -1])
     if n_jk < len(w_c):
         raise RuntimeError(
-            "The number of jackknife regions cannot be smaller than the " +
-            "number of continous fields. Try increasing `distance_threshold`" +
-            " or decreasing `centers`.")
+            "The number of jackknife regions cannot be smaller than the "
+            + "number of continous fields. Try increasing `distance_threshold`"
+            + " or decreasing `centers`."
+        )
 
     # Assign the number of jackknife fields according to the total number of
     # objects in each field.
-    n_jk_per_c = np.diff(np.rint(
-        np.cumsum(w_c) / np.sum(w_c) * n_jk).astype(int), prepend=0)
+    n_jk_per_c = np.diff(
+        np.rint(np.cumsum(w_c) / np.sum(w_c) * n_jk).astype(int), prepend=0
+    )
 
     # It can happen that one field is assigned 0 jackknife fields. In this
     # case, we will assign 1.
@@ -110,14 +114,26 @@ def compute_jackknife_fields(table, centers, distance_threshold=1,
     for i in range(len(w_c)):
         mask = i != c
         if w_c[i] > 0:
-            init = np.vstack([init, xyz[~mask][np.random.choice(
-                np.sum(~mask), n_jk_per_c[i], replace=False,
-                p=weights[~mask] / w_c[i])]])
+            init = np.vstack(
+                [
+                    init,
+                    xyz[~mask][
+                        np.random.choice(
+                            np.sum(~mask),
+                            n_jk_per_c[i],
+                            replace=False,
+                            p=weights[~mask] / w_c[i],
+                        )
+                    ],
+                ]
+            )
 
-    kmeans = MiniBatchKMeans(n_clusters=n_jk, init=init, n_init=1,
-                             random_state=int(rng.integers(2**31)))
+    kmeans = MiniBatchKMeans(
+        n_clusters=n_jk, init=init, n_init=1, random_state=int(rng.integers(2**31))
+    )
     centers = kmeans.fit(
-        xyz[weights > 0], sample_weight=weights[weights > 0]).cluster_centers_
+        xyz[weights > 0], sample_weight=weights[weights > 0]
+    ).cluster_centers_
     compute_jackknife_fields(table, centers)
 
     return centers
@@ -209,7 +225,16 @@ def smooth_correlation_matrix(cor, sigma, exclude_diagonal=True):
 
 
 def jackknife_resampling(
-    f, table_l, table_r=None, table_l_2=None, table_r_2=None, njobs=1, **kwargs
+    f,
+    table_l,
+    table_r=None,
+    table_l_2=None,
+    table_r_2=None,
+    njobs=1,
+    backend="threading",
+    inner_threads=1,
+    progress=False,
+    **kwargs,
 ):
     """Compute the covariance of a function from jackknife re-sampling.
 
@@ -234,9 +259,17 @@ def jackknife_resampling(
         Precompute results for a second set of random lenses. The input
         function must accept the second random lens table via the `table_r_2`
         keyword argument. Default is None.
-    n_jobs : int, optional
-        Number of parallel jobs to run. Default is 1, which means no parallelism.
-    kwargs : dict, optional
+    njobs : int, optional
+        Number of parallel jobs. Default is 1 (no parallelism).
+    backend : {"threading", "loky"}, optional
+        joblib backend. "loky" uses separate processes (more robust against
+        thread-unsafe code, but tables are pickled to the workers).
+    inner_threads : int, optional
+        Max threads for BLAS/OpenMP pools inside each worker. Default is 1,
+        which avoids oversubscription.
+    progress : bool, optional
+        Show a tqdm progress bar. Default is False.
+    kwargs : dict
         Additional keyword arguments to be passed to the function.
 
     Returns
@@ -268,15 +301,27 @@ def jackknife_resampling(
             return f(table_l[mask_l], **kw)
 
     fields = np.unique(table_l["field_jk"])
+    pbar_kw = dict(total=len(fields), desc="Jackknife fields", disable=not progress)
 
-    if njobs != 1:
-        samples = Parallel(n_jobs=njobs, prefer="threads")(
-            delayed(_sample)(field_jk) for field_jk in fields
-        )
+    if njobs == 1:
+        samples = [_sample(fj) for fj in tqdm(fields, **pbar_kw)]
     else:
-        samples = list(map(_sample, fields))
+        with Parallel(
+            n_jobs=njobs,
+            backend=backend,
+            return_as="generator",
+            inner_max_num_threads=inner_threads if backend == "loky" else None,
+        ) as parallel:
+            samples = list(
+                tqdm(parallel(delayed(_sample)(fj) for fj in fields), **pbar_kw)
+            )
+        # threadpool_limits is process-wide, so it covers the threading backend
+        with threadpool_limits(limits=inner_threads):
+            gen = parallel(delayed(_sample)(fj) for fj in fields)
+            samples = list(tqdm(gen, **pbar_kw))
 
     return (len(fields) - 1) * np.cov(np.array(samples), rowvar=False, ddof=0)
+
 
 def jackknife_field_sizes(centers):
     """Characteristic angular size of each JK subregion, following the usage
