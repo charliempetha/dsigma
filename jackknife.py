@@ -312,13 +312,15 @@ def jackknife_resampling(
             return_as="generator",
             inner_max_num_threads=inner_threads if backend == "loky" else None,
         ) as parallel:
-            samples = list(
-                tqdm(parallel(delayed(_sample)(fj) for fj in fields), **pbar_kw)
-            )
-        # threadpool_limits is process-wide, so it covers the threading backend
-        with threadpool_limits(limits=inner_threads):
-            gen = parallel(delayed(_sample)(fj) for fj in fields)
-            samples = list(tqdm(gen, **pbar_kw))
+            if backend == "threading":
+                with threadpool_limits(limits=inner_threads):
+                    samples = list(
+                        tqdm(parallel(delayed(_sample)(fj) for fj in fields), **pbar_kw)
+                    )
+            else:
+                samples = list(
+                    tqdm(parallel(delayed(_sample)(fj) for fj in fields), **pbar_kw)
+                )
 
     return (len(fields) - 1) * np.cov(np.array(samples), rowvar=False, ddof=0)
 
